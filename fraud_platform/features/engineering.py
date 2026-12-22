@@ -21,6 +21,16 @@ PaySim — genuine transactions obey accounting identities, fraud does not):
     amount_to_oldOrg     amount / (oldbalanceOrg + 1)
     type_TRANSFER        one-hot: transaction type is TRANSFER
     type_CASH_OUT        one-hot: transaction type is CASH_OUT
+
+Two feature sets
+----------------
+``full``      all of the above. Several of these use balances *after* the
+              transaction (newbalanceOrig, newbalanceDest and everything derived
+              from them). In real-time authorisation those values do not exist
+              yet, so this set overstates what a live scorer could achieve.
+``pre_auth``  only information available *before* the payment is approved:
+              amount, balances before, destination type and transaction type,
+              plus amount_exceeds_balance (amount > oldbalanceOrg).
 """
 
 from __future__ import annotations
@@ -47,6 +57,23 @@ FEATURE_COLUMNS: list[str] = [
     "type_CASH_OUT",
 ]
 
+# Features a live scorer could compute before approving the payment.
+PRE_AUTH_FEATURE_COLUMNS: list[str] = [
+    "amount",
+    "oldbalanceOrg",
+    "oldbalanceDest",
+    "amount_to_oldOrg",
+    "amount_exceeds_balance",
+    "dest_is_merchant",
+    "type_TRANSFER",
+    "type_CASH_OUT",
+]
+
+FEATURE_SETS: dict[str, list[str]] = {
+    "full": FEATURE_COLUMNS,
+    "pre_auth": PRE_AUTH_FEATURE_COLUMNS,
+}
+
 _REQUIRED_RAW_COLUMNS = [
     "type",
     "amount",
@@ -57,11 +84,23 @@ _REQUIRED_RAW_COLUMNS = [
 ]
 
 
-def build_features(df: pd.DataFrame) -> pd.DataFrame:
+def feature_columns(feature_set: str = "full") -> list[str]:
+    """Return the column list for a named feature set ("full" or "pre_auth")."""
+    try:
+        return FEATURE_SETS[feature_set]
+    except KeyError:
+        raise ValueError(
+            f"Unknown feature_set {feature_set!r}; choose from {sorted(FEATURE_SETS)}"
+        ) from None
+
+
+def build_features(df: pd.DataFrame, feature_set: str = "full") -> pd.DataFrame:
     """Vectorised feature engineering for a batch of transactions.
 
-    Returns a new DataFrame with exactly ``FEATURE_COLUMNS`` columns.
+    Returns a new DataFrame with exactly the columns of ``feature_set``
+    (``FEATURE_COLUMNS`` by default).
     """
+    columns = feature_columns(feature_set)
     missing = [c for c in _REQUIRED_RAW_COLUMNS if c not in df.columns]
     if missing:
         raise ValueError(f"Missing required raw columns: {missing}")
@@ -84,6 +123,7 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     out["errorBalanceDest"] = old_dest + amount - new_dest
 
     out["amount_to_oldOrg"] = amount / (old_org + 1.0)
+    out["amount_exceeds_balance"] = (amount > old_org).astype(int)
     out["orig_zeroed_out"] = ((new_org == 0) & (amount > 0)).astype(int)
 
     name_dest = df.get("nameDest")
@@ -96,10 +136,12 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     out["type_TRANSFER"] = (tx_type == "TRANSFER").astype(int)
     out["type_CASH_OUT"] = (tx_type == "CASH_OUT").astype(int)
 
-    return out[FEATURE_COLUMNS].replace([np.inf, -np.inf], 0.0).fillna(0.0)
+    return out[columns].replace([np.inf, -np.inf], 0.0).fillna(0.0)
 
 
-def engineer_transaction(tx: Mapping[str, object]) -> pd.DataFrame:
+def engineer_transaction(
+    tx: Mapping[str, object], feature_set: str = "full"
+) -> pd.DataFrame:
     """Feature-engineer a single transaction dict into a 1-row DataFrame.
 
     Used by the FastAPI serving layer. Missing balance fields default to 0.
@@ -113,4 +155,4 @@ def engineer_transaction(tx: Mapping[str, object]) -> pd.DataFrame:
         "newbalanceDest": tx.get("newbalanceDest", 0.0),
         "nameDest": tx.get("nameDest", ""),
     }
-    return build_features(pd.DataFrame([row]))
+    return build_features(pd.DataFrame([row]), feature_set=feature_set)

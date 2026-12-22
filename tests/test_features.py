@@ -6,6 +6,7 @@ import pytest
 
 from fraud_platform.features.engineering import (
     FEATURE_COLUMNS,
+    PRE_AUTH_FEATURE_COLUMNS,
     build_features,
     engineer_transaction,
 )
@@ -109,3 +110,34 @@ def test_no_inf_or_nan_leaks():
     )
     feats = build_features(df)
     assert np.isfinite(feats.to_numpy()).all()
+
+
+# --- pre-authorisation feature set -------------------------------------------
+
+POST_TRANSACTION = {
+    "newbalanceOrig",
+    "newbalanceDest",
+    "errorBalanceOrig",
+    "errorBalanceDest",
+    "orig_zeroed_out",
+}
+
+
+def test_pre_auth_excludes_post_transaction_features():
+    assert not POST_TRANSACTION & set(PRE_AUTH_FEATURE_COLUMNS)
+
+
+def test_pre_auth_ignores_post_transaction_balances(sample_batch):
+    """Changing the after-payment balances must not change pre-auth features."""
+    altered = sample_batch.copy()
+    altered["newbalanceOrig"] = altered["newbalanceOrig"] + 12345.0
+    altered["newbalanceDest"] = 0.0
+    pd.testing.assert_frame_equal(
+        build_features(sample_batch, feature_set="pre_auth"),
+        build_features(altered, feature_set="pre_auth"),
+    )
+
+
+def test_unknown_feature_set_raises(sample_batch):
+    with pytest.raises(ValueError):
+        build_features(sample_batch, feature_set="everything")
