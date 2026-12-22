@@ -5,14 +5,18 @@ Pipeline:
   2. Restrict to the transaction types where fraud can occur (TRANSFER,
      CASH_OUT) — scoring PAYMENT/CASH_IN/DEBIT wastes signal because they are
      never fraudulent in PaySim.
-  3. Engineer features (src/features/engineering.py).
-  4. Train a classifier with class weighting for the extreme imbalance.
-  5. Evaluate (ROC-AUC, PR-AUC, precision/recall/F1) and persist the model
+  3. Engineer features (fraud_platform/features/engineering.py) using the
+     configured feature set ("pre_auth" by default).
+  4. Hold out the latest steps as the test set (time split), so the model is
+     evaluated on transactions that happen after the ones it learned from.
+  5. Train a classifier with class weighting for the extreme imbalance.
+  6. Evaluate (ROC-AUC, PR-AUC, precision/recall/F1) and persist the model
      plus a JSON metadata sidecar.
 
 Run:
     python -m fraud_platform.training.train
     python -m fraud_platform.training.train --algorithm gradient_boosting
+    python -m fraud_platform.training.train --feature-set full --split random
 """
 
 from __future__ import annotations
@@ -42,7 +46,7 @@ from sklearn.model_selection import train_test_split
 from fraud_platform.config import CONFIG
 from fraud_platform.data.generate_synthetic import generate
 from fraud_platform.data.validate import describe, validate_paysim
-from fraud_platform.features.engineering import FEATURE_COLUMNS, build_features
+from fraud_platform.features.engineering import build_features, feature_columns
 from fraud_platform.logging_config import get_logger
 
 logger = get_logger(__name__)
@@ -104,8 +108,47 @@ def build_model(algorithm: str, scale_pos_weight: float = 1.0):
     raise ValueError(f"Unknown algorithm: {algorithm}")
 
 
-def train(algorithm: str | None = None) -> dict:
+def split_data(X: pd.DataFrame, y: np.ndarray, steps: pd.Series, split: str):
+    """Return X_train, X_test, y_train, y_test and the time cutoff (or None).
+
+    ``time``: every transaction at or before the cutoff step is used for
+    training and every later one for testing, so no future information leaks
+    into training. ``random``: stratified random split.
+    """
+    test_size = float(CONFIG.data.test_size)
+    if split == "random":
+        X_train, X_test, y_train, y_test = train_test_split(
+            X,
+            y,
+            test_size=test_size,
+            random_state=CONFIG.data.random_state,
+            stratify=y,
+        )
+        return X_train, X_test, y_train, y_test, None
+    if split == "time":
+        cutoff = int(steps.quantile(1.0 - test_size))
+        train_mask = (steps <= cutoff).to_numpy()
+        if train_mask.all() or not train_mask.any():
+            raise ValueError("Time split produced an empty train or test set")
+        return (
+            X[train_mask],
+            X[~train_mask],
+            y[train_mask],
+            y[~train_mask],
+            cutoff,
+        )
+    raise ValueError(f"Unknown split: {split!r} (use 'time' or 'random')")
+
+
+def train(
+    algorithm: str | None = None,
+    feature_set: str | None = None,
+    split: str | None = None,
+) -> dict:
     algorithm = algorithm or CONFIG.model.algorithm
+    feature_set = feature_set or CONFIG.get_path("features.feature_set", "full")
+    split = split or CONFIG.get_path("data.split", "random")
+    columns = feature_columns(feature_set)
     df = load_dataset(CONFIG.data.raw_path)
 
     # Focus on fraud-eligible transaction types.
@@ -119,15 +162,17 @@ def train(algorithm: str | None = None) -> dict:
         f"{int(subset['isFraud'].sum()):,}",
     )
 
-    X = build_features(subset)
+    X = build_features(subset, feature_set=feature_set)
     y = subset["isFraud"].astype(int).values
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X,
-        y,
-        test_size=CONFIG.data.test_size,
-        random_state=CONFIG.data.random_state,
-        stratify=y,
+    X_train, X_test, y_train, y_test, cutoff = split_data(X, y, subset["step"], split)
+    logger.info(
+        "Features: %s (%d) | split: %s%s | test fraud cases: %d",
+        feature_set,
+        len(columns),
+        split,
+        f" (train steps <= {cutoff})" if cutoff is not None else "",
+        int(y_test.sum()),
     )
 
     # For imbalance-aware models (xgboost), weight the positive class.
@@ -168,7 +213,7 @@ def train(algorithm: str | None = None) -> dict:
         importances = dict(
             sorted(
                 zip(
-                    FEATURE_COLUMNS,
+                    columns,
                     model.feature_importances_.tolist(),
                     strict=True,
                 ),
@@ -180,7 +225,10 @@ def train(algorithm: str | None = None) -> dict:
     metadata = {
         "algorithm": algorithm,
         "trained_at": datetime.now(timezone.utc).isoformat(),
-        "feature_columns": FEATURE_COLUMNS,
+        "feature_set": feature_set,
+        "feature_columns": columns,
+        "split": split,
+        "time_cutoff_step": cutoff,
         "scored_types": scored_types,
         "decision_threshold": threshold,
         "train_rows": int(len(X_train)),
@@ -213,8 +261,10 @@ def main() -> None:
         choices=["random_forest", "gradient_boosting", "xgboost", "logistic"],
         default=None,
     )
+    parser.add_argument("--feature-set", choices=["full", "pre_auth"], default=None)
+    parser.add_argument("--split", choices=["time", "random"], default=None)
     args = parser.parse_args()
-    train(algorithm=args.algorithm)
+    train(algorithm=args.algorithm, feature_set=args.feature_set, split=args.split)
 
 
 if __name__ == "__main__":

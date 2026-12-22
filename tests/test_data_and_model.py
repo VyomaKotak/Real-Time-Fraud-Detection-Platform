@@ -160,3 +160,18 @@ def test_fastapi_score_endpoint(tmp_path, monkeypatch):
     )
     assert batch.status_code == 200
     assert len(batch.json()["results"]) == 2
+
+
+def test_time_split_trains_on_the_past_only():
+    import numpy as np
+    import pandas as pd
+
+    from fraud_platform.training.train import split_data
+
+    steps = pd.Series(np.arange(1, 101))
+    X = pd.DataFrame({"f": np.arange(100)})
+    y = np.zeros(100, dtype=int)
+    y[::10] = 1
+    X_train, X_test, _, _, cutoff = split_data(X, y, steps, "time")
+    assert cutoff is not None
+    assert steps[X_train.index].max() <= cutoff < steps[X_test.index].min()

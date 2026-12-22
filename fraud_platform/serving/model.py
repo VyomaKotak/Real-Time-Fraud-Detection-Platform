@@ -68,7 +68,10 @@ class FraudModel:
         probs = pd.Series(0.0, index=df.index, dtype=float)
         eligible = df["type"].astype(str).isin(self.scored_types)
         if eligible.any():
-            feats = build_features(df.loc[eligible])
+            # Use the same feature set the model was trained on (older models
+            # without this field were trained on the full set).
+            feature_set = self.metadata.get("feature_set", "full")
+            feats = build_features(df.loc[eligible], feature_set=feature_set)
             probs.loc[eligible] = self._model.predict_proba(feats)[:, 1]
         return probs
 

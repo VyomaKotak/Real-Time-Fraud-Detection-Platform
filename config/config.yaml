@@ -12,6 +12,12 @@ data:
   synthetic_rows: 200000
   test_size: 0.2
   random_state: 42
+  # How to hold out the test set:
+  #   time   - train on earlier steps, test on the latest ~test_size of steps
+  #            (how the model would actually be used: trained on the past,
+  #            scoring the future)
+  #   random - stratified random split (optimistic: mixes past and future)
+  split: time
 
 features:
   # Transaction types in PaySim. Fraud only ever occurs in TRANSFER / CASH_OUT.
@@ -25,6 +31,10 @@ features:
   scored_types:
     - TRANSFER
     - CASH_OUT
+  # full     - every engineered feature, including balances AFTER the payment
+  # pre_auth - only what is known before the payment is approved
+  #            (see fraud_platform/features/engineering.py)
+  feature_set: pre_auth
 
 model:
   path: models/fraud_model.joblib
